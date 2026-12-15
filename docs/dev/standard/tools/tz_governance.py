@@ -20,10 +20,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rule_traceability_types import RuleFinding, emits_diagnostic, enforces_rule  # noqa: E402
 
-VALID_STATUSES = {"DRAFT", "TODO", "WIP", "REVIEW", "BLOCKED", "DONE", "ARCHIVE", "CONFLICT"}
+VALID_STATUSES = {"DRAFT", "TODO", "WIP", "PARTIAL", "REVIEW", "BLOCKED", "DONE", "ARCHIVE", "CONFLICT"}
 STATUS_FOLDER_TOKENS = {
     "реализовано", "для реализации", "сделано", "выполнено",
-    "done", "todo", "wip", "review", "blocked", "archive",
+    "done", "todo", "wip", "partial", "review", "blocked", "archive",
 }
 INDEX_FILE_NAMES = {"readme.md"}
 STRONG_EVIDENCE = {"TEST", "RUNTIME"}
@@ -39,7 +39,7 @@ EVIDENCE_RE = re.compile(r"\b(?P<kind>" + "|".join(sorted(ALL_EVIDENCE)) + r")\b
 STATUS_SUFFIX_RE = re.compile(r"__(?P<status>[A-Z_]+)$")
 LINE_SUFFIX_RE = re.compile(r"^(?P<path>.+?):(?P<lines>\d+(?:[-,]\d+)*)$")
 NUMERIC_PREFIX_RE = re.compile(r"^\d+[._ -]*")
-BRACKET_STATUS_RE = re.compile(r"\s*\[(?:DONE|TODO|WIP|REVIEW|BLOCKED|ARCHIVE|DRAFT|CONFLICT)[^\]]*\]\s*", re.I)
+BRACKET_STATUS_RE = re.compile(r"\s*\[(?:DONE|TODO|WIP|PARTIAL|REVIEW|BLOCKED|ARCHIVE|DRAFT|CONFLICT)[^\]]*\]\s*", re.I)
 
 
 @dataclass
@@ -61,7 +61,10 @@ def _finding(code: str, rule_id: str, message: str, *, severity: str = "ERROR", 
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=False)
+    # Доказательством бывает двоичный файл или исходник не в UTF-8: вывод
+    # `git show` декодируется с заменой, а не роняет проверку.
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", check=False)
 
 
 def _relative_safe_path(value: str) -> str | None:
@@ -193,13 +196,14 @@ def validate_layout(root: Path, docs_relative: str = "docs/ТЗ") -> list[RuleFi
     return findings
 
 
-@enforces_rule("APS-TZ-STATUS-AUTHORITY-001")
-@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-001", "TZ_STATUS_AUTHORITY_VALID")
-@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-001", "TZ_STATUS_MISSING")
-@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-001", "TZ_STATUS_CONFLICT")
-@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-001", "TZ_BLOCK_REASON_MISSING")
-@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-001", "TZ_CONFLICT_REFERENCE_MISSING")
-@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-001", "TZ_CONDITIONAL_DONE_FORBIDDEN")
+@enforces_rule("APS-TZ-STATUS-AUTHORITY-002")
+@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-002", "TZ_STATUS_AUTHORITY_VALID")
+@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-002", "TZ_STATUS_MISSING")
+@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-002", "TZ_STATUS_CONFLICT")
+@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-002", "TZ_BLOCK_REASON_MISSING")
+@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-002", "TZ_CONFLICT_REFERENCE_MISSING")
+@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-002", "TZ_CONDITIONAL_DONE_FORBIDDEN")
+@emits_diagnostic("APS-TZ-STATUS-AUTHORITY-002", "TZ_PARTIAL_SHAPE_INVALID")
 def validate_status_authority(path: Path, text: str) -> list[RuleFinding]:
     findings: list[RuleFinding] = []
     header = parse_header(text)
@@ -207,33 +211,41 @@ def validate_status_authority(path: Path, text: str) -> list[RuleFinding]:
     suffix = filename_status(path)
     if status not in VALID_STATUSES or suffix not in VALID_STATUSES:
         findings.append(_finding(
-            "TZ_STATUS_MISSING", "APS-TZ-STATUS-AUTHORITY-001",
+            "TZ_STATUS_MISSING", "APS-TZ-STATUS-AUTHORITY-002",
             "Status must exist both in the header and in the __STATUS filename suffix.",
             header_status=status or None, filename_status=suffix, path=path.as_posix(),
         ))
     elif status != suffix:
         findings.append(_finding(
-            "TZ_STATUS_CONFLICT", "APS-TZ-STATUS-AUTHORITY-001",
+            "TZ_STATUS_CONFLICT", "APS-TZ-STATUS-AUTHORITY-002",
             "Header status is canonical and must match the filename suffix.",
             header_status=status, filename_status=suffix, path=path.as_posix(),
         ))
     if status == "BLOCKED" and not header.get("Blocked-by"):
         findings.append(_finding(
-            "TZ_BLOCK_REASON_MISSING", "APS-TZ-STATUS-AUTHORITY-001",
+            "TZ_BLOCK_REASON_MISSING", "APS-TZ-STATUS-AUTHORITY-002",
             "BLOCKED requires Blocked-by.", path=path.as_posix(),
         ))
     if status == "CONFLICT" and not header.get("Conflicts-with"):
         findings.append(_finding(
-            "TZ_CONFLICT_REFERENCE_MISSING", "APS-TZ-STATUS-AUTHORITY-001",
+            "TZ_CONFLICT_REFERENCE_MISSING", "APS-TZ-STATUS-AUTHORITY-002",
             "CONFLICT requires Conflicts-with.", path=path.as_posix(),
         ))
     if status == "DONE" and re.search(r"(?:кроме|основн(?:ой|ая)\s+контур|poc|частич)", text, re.I):
         findings.append(_finding(
-            "TZ_CONDITIONAL_DONE_FORBIDDEN", "APS-TZ-STATUS-AUTHORITY-001",
+            "TZ_CONDITIONAL_DONE_FORBIDDEN", "APS-TZ-STATUS-AUTHORITY-002",
             "Conditional DONE wording is forbidden.", path=path.as_posix(),
         ))
+    if status == "PARTIAL":
+        criteria = parse_criteria(text)
+        if not any(c.checked for c in criteria) or not any(c.priority == "must" and not c.checked for c in criteria):
+            findings.append(_finding(
+                "TZ_PARTIAL_SHAPE_INVALID", "APS-TZ-STATUS-AUTHORITY-002",
+                "PARTIAL requires at least one checked criterion and at least one unchecked must.",
+                path=path.as_posix(),
+            ))
     if not findings:
-        findings.append(_finding("TZ_STATUS_AUTHORITY_VALID", "APS-TZ-STATUS-AUTHORITY-001", "Status authority is consistent.", severity="INFO"))
+        findings.append(_finding("TZ_STATUS_AUTHORITY_VALID", "APS-TZ-STATUS-AUTHORITY-002", "Status authority is consistent.", severity="INFO"))
     return findings
 
 
@@ -384,6 +396,27 @@ def validate_independence(root: Path, path: Path, text: str) -> list[RuleFinding
     return findings
 
 
+def _strip_docstring(node: ast.AST) -> None:
+    body = getattr(node, "body", None)
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        node.body = body[1:] or [ast.Pass()]
+
+
+def _structure_dump(node: ast.AST) -> str:
+    """Структура узла без строк документации на любой глубине.
+
+    Строка документации — первое выражение-строка в теле модуля, класса или
+    функции. Её правка структуру не меняет: `APS-TZ-EVIDENCE-GRANULARITY-002`.
+    Узел копируется заново разбором, чтобы не портить переданное дерево.
+    """
+    tree = ast.parse(ast.unparse(node))
+    for item in ast.walk(tree):
+        if isinstance(item, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            _strip_docstring(item)
+    return ast.dump(tree, include_attributes=False)
+
+
 def _node_source(text: str, symbol: str) -> str | None:
     """Исходник именованного узла: `def`, `async def` или `class`.
 
@@ -398,12 +431,12 @@ def _node_source(text: str, symbol: str) -> str | None:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
                 and node.name == symbol:
-            return ast.dump(node, include_attributes=False)
+            return _structure_dump(node)
     return None
 
 
-@enforces_rule("APS-TZ-EVIDENCE-GRANULARITY-001")
-@emits_diagnostic("APS-TZ-EVIDENCE-GRANULARITY-001", "TZ_EVIDENCE_NODE_UNCHANGED")
+@enforces_rule("APS-TZ-EVIDENCE-GRANULARITY-002")
+@emits_diagnostic("APS-TZ-EVIDENCE-GRANULARITY-002", "TZ_EVIDENCE_NODE_UNCHANGED")
 def _evidence_changed(root: Path, commit: str, safe: str, node: str | None) -> bool | None:
     """Изменилось ли доказательство между `commit` и `HEAD`.
 
@@ -424,15 +457,22 @@ def _evidence_changed(root: Path, commit: str, safe: str, node: str | None) -> b
         return None
     if changed.returncode == 0:
         return False
-    if not node:
+    if not node and not safe.endswith(".py"):
         return True
-    symbol = node.split("[")[0].split("::")[-1]
     old = _git(root, "show", f"{commit}:{safe}")
     if old.returncode != 0:
         return True
     current = (root / safe)
     if not current.is_file():
         return True
+    if not node:
+        try:
+            old_tree = ast.parse(old.stdout)
+            new_tree = ast.parse(current.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            return True
+        return _structure_dump(old_tree) != _structure_dump(new_tree)
+    symbol = node.split("[")[0].split("::")[-1]
     old_node = _node_source(old.stdout, symbol)
     new_node = _node_source(current.read_text(encoding="utf-8", errors="replace"), symbol)
     if old_node is None or new_node is None:
@@ -516,7 +556,7 @@ def validate_audit_sequence(root: Path, relative: str = "reference/audit_sequenc
 
 
 @enforces_rule("APS-TZ-LAYOUT-001")
-@enforces_rule("APS-TZ-STATUS-AUTHORITY-001")
+@enforces_rule("APS-TZ-STATUS-AUTHORITY-002")
 @enforces_rule("APS-TZ-DONE-EVIDENCE-001")
 @enforces_rule("APS-TZ-DONE-INDEPENDENCE-001")
 @enforces_rule("APS-TZ-AUDIT-SEQUENCE-001")

@@ -213,7 +213,11 @@ def _iter_tree(root: Path, pattern: str = "*"):
     """
     declared = _declared_scope_exclusions(root)
     for path in root.rglob(pattern):
-        posix = path.relative_to(root).as_posix()
+        rel = path.relative_to(root)
+        # Каталог .git — служебная база Git, не часть поставки или дерева проекта.
+        if rel.parts and rel.parts[0] == ".git":
+            continue
+        posix = rel.as_posix()
         if any(posix == d or posix.startswith(d + "/") for d in declared):
             continue
         yield path
@@ -276,7 +280,7 @@ PACKAGE_REQUIRED = [
     "tools/merge_readiness_gate.py", "tools/function_registry.py",
     "tools/project_health_audit.py", "tools/audit_tz_implementation.py",
     "templates/README_TEMPLATE.md", "templates/RFC_TEMPLATE.md",
-    "checklists/docs_review.md", "prompts/apply_docs_standard.md",
+    "checklists/docs_review.md", "prompts/remediation/apply_docs_standard.md",
     "core/AGENT_INSTRUCTIONS_STANDARD.md", "core/REFERENCE_DATA_STANDARD.md",
     "core/SPEC_SYNC_STANDARD.md",
     "core/NO_HARDCODE_POLICY.md",
@@ -289,13 +293,13 @@ PACKAGE_REQUIRED = [
     "reference/SUCCESS_PATTERNS.md", "reference/ANTI_PATTERNS.md",
     "reference/VALIDATION_FAILURES.md", "reference/AGENT_BEHAVIOR_NOTES.md",
     "templates/PATTERN_CARD_TEMPLATE.md", "templates/POST_TASK_LESSONS_TEMPLATE.md",
-    "prompts/extract_lessons_from_completed_task.md",
+    "prompts/verification/extract_lessons_from_completed_task.md",
     "skills/maintenance/harvest-lessons/SKILL.md",
     "schemas/engineering_patterns.schema.json",
     "tests/test_validate_structure.py",
     "checklists/best_engineering_review.md", "checklists/ai_agent_code_review.md",
-    "prompts/enforce_best_engineering_style.md",
-    "prompts/review_ai_agent_output_like_senior_maintainer.md",
+    "prompts/remediation/enforce_best_engineering_style.md",
+    "prompts/verification/review_ai_agent_output_like_senior_maintainer.md",
     "templates/PYTHON_MODULE_TEMPLATE.py", "templates/CLI_ENTRYPOINT_TEMPLATE.py",
     "templates/BIN_LAUNCHER_TEMPLATE.sh", "templates/BIN_LAUNCHER_TEMPLATE.cmd",
     "templates/BIN_LAUNCHER_TEMPLATE.ps1",
@@ -326,7 +330,7 @@ PACKAGE_REQUIRED = [
     "templates/sync_jobs.json", "templates/encrypted_env_policy.json",
     "templates/automation_jobs.json", "templates/automation_sync_jobs.yaml",
     "templates/encrypt_env.py", "templates/rsync_job.sh", "templates/restic_backup_job.sh",
-    "prompts/setup_laptop_server_sync.md", "prompts/review_sync_backup_secrets_setup.md",
+    "prompts/migration/setup_laptop_server_sync.md", "prompts/audit/sync/review_sync_backup_secrets_setup.md",
     "adapters/park/ECOSYSTEM_SERVICES.md",
     "core/GIT_AGENT_WORKFLOW_STANDARD.md", "core/AUTOMATED_CODE_AUDIT_STANDARD.md",
     "schemas/git_agent_policy.schema.json", "schemas/code_audit_jobs.schema.json",
@@ -353,7 +357,7 @@ OPTIONAL_REGISTRY_FILES = {"constants.json"}
 
 # Единственный объявленный словарь статусов управляемого документа.
 # Нормативный источник — core/TZ_LIFECYCLE_AND_AUDIT_SEQUENCE_STANDARD.md,
-# правило APS-TZ-STATUS-AUTHORITY-001. Совпадение кода с этим документом
+# правило APS-TZ-STATUS-AUTHORITY-002. Совпадение кода с этим документом
 # проверяется тестом test_v2_9_171_status_vocabulary.py: до v2.9.171 набор
 # здесь был короче на REVIEW и CONFLICT, из-за чего предписанная стандартом
 # передача работы проверяющему (`__REVIEW`) давала нарушение.
@@ -361,6 +365,7 @@ SPEC_DOC_STATUSES = (
     "DRAFT",
     "TODO",
     "WIP",
+    "PARTIAL",
     "REVIEW",
     "BLOCKED",
     "DONE",
@@ -571,7 +576,32 @@ def parse_python(path: Path) -> ast.Module | None:
         return None
 
 
+# Виды записи functions.json, которые описывают роль символа, а не его
+# синтаксис. Схема `functions.schema.json` разрешает их с самого начала, но до
+# 3.1.12 проверка символов знала только синтаксические виды и на любой из этих
+# отвечала «не найден»: в automation_server так набралось 172 ложных нарушения
+# на месте реально существующих функций.
+#
+# Обработчик маршрута и команда CLI — функция, и часто вложенная: FastAPI-
+# обработчики объявляют внутри `register_*_routes(app)`, команды — внутри
+# фабрики приложения. Поэтому для них ищется функция на любой глубине модуля.
+# Сервис, адаптер и точка расширения — объект верхнего уровня: класс или
+# функция-фабрика. Запись вида `Класс.метод` для любой роли проверяется как метод.
+ROLE_KINDS_ANY_DEPTH_FUNCTION = frozenset({"api_handler", "cli_command"})
+ROLE_KINDS_TOP_LEVEL_OBJECT = frozenset({"service", "adapter", "extension_point"})
+SYNTAX_KINDS = frozenset({"function", "class", "method", "constant"})
+SUPPORTED_SYMBOL_KINDS = SYNTAX_KINDS | ROLE_KINDS_ANY_DEPTH_FUNCTION | ROLE_KINDS_TOP_LEVEL_OBJECT
+
+_FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
 def module_has_symbol(tree: ast.Module, symbol: str, kind: str) -> bool:
+    if kind in ROLE_KINDS_ANY_DEPTH_FUNCTION | ROLE_KINDS_TOP_LEVEL_OBJECT:
+        if "." in symbol:
+            return module_has_symbol(tree, symbol, "method")
+        if kind in ROLE_KINDS_ANY_DEPTH_FUNCTION:
+            return any(isinstance(n, _FUNCTION_NODES) and n.name == symbol for n in ast.walk(tree))
+        return module_has_symbol(tree, symbol, "class") or module_has_symbol(tree, symbol, "function")
     if kind == "method":
         if "." in symbol:
             class_name, method_name = symbol.split(".", 1)
@@ -611,6 +641,14 @@ def check_python_symbols(root: Path, functions_data: Any) -> list[str]:
             continue
         symbol, kind, rel_path = item.get("symbol"), item.get("kind"), item.get("path")
         if not all(isinstance(v, str) for v in (symbol, kind, rel_path)):
+            continue
+        if kind not in SUPPORTED_SYMBOL_KINDS:
+            # Неизвестный вид — не «символа нет»: иначе расхождение схемы и
+            # проверки снова выглядит как сотни нарушений в чужом коде.
+            out.append(
+                f"docs/registry/functions.json[{idx}]: вид {kind!r} не поддерживается проверкой символов; "
+                f"допустимые: {', '.join(sorted(SUPPORTED_SYMBOL_KINDS))}"
+            )
             continue
         tree = parse_python(root / rel_path)
         if tree is None:
@@ -914,6 +952,56 @@ def _skill_invocation_conflicts(front: dict[str, Any], rel: str) -> list[str]:
     return out
 
 
+AGENT_RULE_MAX_BYTES = 24_000
+
+
+def _skill_snapshot(skills_dir: Path) -> dict[str, bytes]:
+    """Снимок содержимого скилов каталога для проверки расхождения копии."""
+    snap: dict[str, bytes] = {}
+    for item in sorted(skills_dir.iterdir()):
+        if not item.is_dir():
+            continue
+        skill_md = item / "SKILL.md"
+        snap[item.name] = skill_md.read_bytes() if skill_md.is_file() else b""
+    return snap
+
+
+def _check_antigravity_adapters(root: Path) -> list[str]:
+    out: list[str] = []
+    gemini = root / "GEMINI.md"
+    if gemini.is_file():
+        raw = gemini.read_bytes()
+        text = raw.decode("utf-8", errors="ignore")
+        if len(raw) > AGENT_RULE_MAX_BYTES:
+            out.append(
+                f"GEMINI.md: {len(raw)} байт > {AGENT_RULE_MAX_BYTES} "
+                "(порог усечения Antigravity) — вынеси детали в docs/"
+            )
+        if "AGENTS.md" not in text:
+            out.append("GEMINI.md: переходник не ссылается на корневой AGENTS.md")
+
+    rules_dir = root / ".agents" / "rules"
+    if rules_dir.is_dir():
+        for rule in sorted(rules_dir.glob("*.md")):
+            raw = rule.read_bytes()
+            lines = len(raw.decode("utf-8", errors="ignore").splitlines())
+            rel = rule.relative_to(root).as_posix()
+            if lines > 200:
+                out.append(f"{rel}: {lines} строк > 200 — вынеси детали в docs/")
+            if len(raw) > AGENT_RULE_MAX_BYTES:
+                out.append(f"{rel}: {len(raw)} байт > {AGENT_RULE_MAX_BYTES} (порог усечения Antigravity)")
+
+    ag_skills = root / ".agents" / "skills"
+    cl_skills = root / ".claude" / "skills"
+    if ag_skills.is_symlink() and not ag_skills.exists():
+        out.append(".agents/skills: битая символическая ссылка")
+    elif ag_skills.is_dir() and cl_skills.is_dir():
+        same_target = ag_skills.is_symlink() and ag_skills.resolve() == cl_skills.resolve()
+        if not same_target and _skill_snapshot(ag_skills) != _skill_snapshot(cl_skills):
+            out.append(".agents/skills расходится с .claude/skills — замени на симлинк ../.claude/skills")
+    return out
+
+
 # --- инструкции агентов: единый контракт + один конфиг на инструмент ---
 def check_agent_config(root: Path) -> list[str]:
     out: list[str] = []
@@ -923,6 +1011,7 @@ def check_agent_config(root: Path) -> list[str]:
         ("opencode.json", ".opencode/opencode.json"),
         ("CLAUDE.md", ".claude/CLAUDE.md"),
         ("codex.toml", ".codex/config.toml"),
+        ("GEMINI.md", ".agents/GEMINI.md"),
     ]
     for a, b in pairs:
         if (root / a).exists() and (root / b).exists():
@@ -930,12 +1019,19 @@ def check_agent_config(root: Path) -> list[str]:
     # проверка «устаревший путь docs/architecture/» удалена (урок пилота qai,
     # v2.9.36): это была конвенция одного проекта, протёкшая в универсальный
     # валидатор — у других проектов docs/architecture/ живой канонический каталог.
-    for name in ("AGENTS.md", "CLAUDE.md"):
+    for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
         f = root / name
         if f.exists():
-            lines = len(f.read_text(encoding="utf-8", errors="ignore").splitlines())
+            raw = f.read_bytes()
+            lines = len(raw.decode("utf-8", errors="ignore").splitlines())
             if lines > 200:
                 out.append(f"{name}: {lines} строк > 200 — вынеси детали в docs/ (тонкий контракт)")
+            if name == "AGENTS.md" and len(raw) > AGENT_RULE_MAX_BYTES:
+                out.append(
+                    f"{name}: {len(raw)} байт > {AGENT_RULE_MAX_BYTES} "
+                    "(порог усечения Antigravity) — вынеси детали в docs/"
+                )
+    out.extend(_check_antigravity_adapters(root))
     root_agents = root / "AGENTS.md"
     # v2.9.37 (урок пилота RAG): уважаем скан-границу — иначе ловим AGENTS.md
     # в .claude/worktrees/, project_data/ (пользовательские данные) и т.п.
@@ -9091,6 +9187,7 @@ def main() -> int:
         try:
             from ecosystem_project_validation import (
                 parse_owner_artifact_args,
+                validate_canon_pins,
                 validate_ecosystem_profile,
                 validate_reuse_decisions,
             )
@@ -9127,6 +9224,10 @@ def main() -> int:
                     decisions_path=reuse_path,
                     canonical_registry_path=canon_path,
                 ))
+                ecosystem_findings.extend(validate_canon_pins(
+                    root,
+                    canonical_registry_path=canon_path,
+                ))
             if args.check_ecosystem_profile:
                 profile_path = Path(args.ecosystem_profile_path) if args.ecosystem_profile_path else None
                 if profile_path is not None and not profile_path.is_absolute():
@@ -9143,6 +9244,9 @@ def main() -> int:
                 ))
                 if finding.severity == "ERROR":
                     problems.append(f"{finding.code}:{finding.rule_id}:{finding.message}")
+                elif finding.severity == "WARNING" and finding.rule_id == "APS-CORE-CANONPIN-001":
+                    # Отставание закрепления: блокирует только с --warnings-as-errors.
+                    problems.append(f"{WARN_PREFIX}{finding.code}:{finding.rule_id}:{finding.message}")
         except Exception as exc:
             finding = RuleFinding(
                 "ECOSYSTEM_VALIDATOR_INTERNAL_ERROR",
