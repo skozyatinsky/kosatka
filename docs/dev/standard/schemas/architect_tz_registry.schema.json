@@ -14,7 +14,7 @@
         "additionalProperties": false,
         "required": ["tz_id", "path", "status", "priority", "scope", "owner", "evidence_refs", "introduced_at", "updated_at", "supersedes"],
         "properties": {
-          "tz_id": {"type": "string", "pattern": "^TZ-[0-9]+$"},
+          "tz_id": {"type": "string", "pattern": "^TZ-[A-Za-z0-9_-]+$"},
           "path": {"type": "string", "minLength": 1},
           "status": {"enum": ["TODO", "IN_PROGRESS", "BLOCKED", "DONE", "ARCHIVED", "REFERENCE", "OTHER_PROJECT"]},
           "priority": {"type": "string", "minLength": 1},
@@ -23,7 +23,38 @@
           "evidence_refs": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
           "introduced_at": {"type": "string", "format": "date"},
           "updated_at": {"type": "string", "format": "date"},
-          "supersedes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+          "supersedes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+          "requirements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "description", "priority", "status", "test_refs"],
+              "properties": {
+                "id": {"type": "string", "pattern": "^TZ-[A-Za-z0-9_-]+-REQ-[0-9]{2,}$"},
+                "description": {"type": "string", "minLength": 1},
+                "priority": {"enum": ["must", "should", "may"]},
+                "status": {"enum": ["DONE", "WIP", "TODO", "BLOCKED", "PARTIAL", "REVIEW"]},
+                "test_refs": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          }
+        }
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "tz_id", "description", "priority", "status", "test_refs"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^TZ-[A-Za-z0-9_-]+-REQ-[0-9]{2,}$"},
+          "tz_id": {"type": "string", "pattern": "^TZ-[A-Za-z0-9_-]+$"},
+          "description": {"type": "string", "minLength": 1},
+          "priority": {"enum": ["must", "should", "may"]},
+          "status": {"enum": ["DONE", "WIP", "TODO", "BLOCKED", "PARTIAL", "REVIEW"]},
+          "test_refs": {"type": "array", "items": {"type": "string"}}
         }
       }
     }
